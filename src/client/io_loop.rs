@@ -83,6 +83,13 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    vpsdesk_channel: Option<(
+        String,
+        u32,
+        bool,
+        Option<crate::vpsdesk_channel_probe::ChannelProbe>,
+    )>,
 }
 
 #[derive(Default)]
@@ -132,6 +139,8 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+            vpsdesk_channel: None,
         }
     }
 
@@ -187,6 +196,31 @@ impl<T: InvokeUiSession> Remote<T> {
                 let is_secured = peer.is_secured();
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                {
+                    let owner_channel = std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some()
+                        && std::env::var_os("VPSDESK_CHANNEL_NONCE").is_some();
+                    let permitted = conn_type == ConnType::DEFAULT_CONN
+                        && crate::vpsdesk_channel_probe::bind_permitted(
+                            owner_channel, is_secured, pk.is_some(),
+                        );
+                    eprintln!(
+                        "vpsdesk-channel bind default_conn={} is_secured={} has_pk={} owner_env={} permitted={}",
+                        conn_type == ConnType::DEFAULT_CONN,
+                        is_secured,
+                        pk.is_some(),
+                        owner_channel,
+                        permitted
+                    );
+                    if permitted {
+                        self.vpsdesk_channel =
+                            Some((self.handler.get_id(), round, false, None));
+                    }
+                    eprintln!(
+                        "vpsdesk-channel bound={}",
+                        self.vpsdesk_channel.is_some()
+                    );
+                }
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -362,6 +396,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&self, round: u32) {
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if let Some((_, _, _, Some(p))) = &self.vpsdesk_channel {
+            p.end();
+        }
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -578,6 +616,39 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.check_clipboard_file_context();
             }
             Data::Message(msg) => {
+                #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                if std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some() {
+                    match &msg.union {
+                        Some(message::Union::MouseEvent(event)) => {
+                            let ready = self.vpsdesk_channel.as_ref()
+                                .and_then(|(_, _, _, probe)| probe.as_ref())
+                                .is_some_and(|probe| probe.mouse_ready());
+                            if !crate::vpsdesk_channel_probe::lab_mouse_requested()
+                                || !self.is_connected || !peer.is_secured() || !ready
+                                || !*self.handler.server_keyboard_enabled.read().unwrap()
+                                || !crate::vpsdesk_channel_probe::lab_mouse_packet(event)
+                            {
+                                return true;
+                            }
+                        }
+                        Some(message::Union::KeyEvent(event)) => {
+                            let ready = self.vpsdesk_channel.as_ref()
+                                .and_then(|(_, _, _, probe)| probe.as_ref())
+                                .is_some_and(|probe| probe.mouse_ready());
+                            if !crate::vpsdesk_channel_probe::lab_keyboard_requested()
+                                || !self.is_connected || !peer.is_secured() || !ready
+                                || !*self.handler.server_keyboard_enabled.read().unwrap()
+                                || !crate::vpsdesk_channel_probe::lab_keyboard_packet(event)
+                            {
+                                return true;
+                            }
+                        }
+                        Some(message::Union::PointerDeviceEvent(_)) => {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 match &msg.union {
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
@@ -1448,6 +1519,33 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                        if let Some((peer_id, round, attempted, probe)) =
+                            &mut self.vpsdesk_channel
+                        {
+                            if !*attempted {
+                                *attempted = true;
+                                eprintln!(
+                                    "vpsdesk-channel probe-open peer={} round={} socket={:?}",
+                                    peer_id,
+                                    round,
+                                    std::env::var_os("VPSDESK_CHANNEL_SOCKET")
+                                );
+                                *probe = crate::vpsdesk_channel_probe::ChannelProbe::open(
+                                    peer_id, *round,
+                                );
+                                eprintln!(
+                                    "vpsdesk-channel probe-open result={}",
+                                    probe.is_some()
+                                );
+                                if let Some(p) = probe {
+                                    p.login();
+                                    self.handler
+                                        .ui_handler
+                                        .vpsdesk_bind_probe(p.clone());
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -2014,6 +2112,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                    if !t.from_client {
+                        if let Some((_, _, _, Some(p))) = &self.vpsdesk_channel {
+                            p.heartbeat();
+                        }
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -2437,6 +2541,11 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        let channel_probe = self
+            .vpsdesk_channel
+            .as_ref()
+            .and_then(|(_, _, _, p)| p.clone());
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2451,6 +2560,13 @@ impl<T: InvokeUiSession> Remote<T> {
                   pixelbuffer: bool| {
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
+                    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                    if let Some(p) = &channel_probe {
+                        if handler.vpsdesk_present(display, data) {
+                            p.presented();
+                        }
+                        return;
+                    }
                     handler.on_rgba(display, data);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]

@@ -1779,6 +1779,14 @@ impl Deref for LoginConfigHandler {
 }
 
 impl LoginConfigHandler {
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    pub(crate) fn vpsdesk_lab_permissions(&mut self) {
+        self.config.view_only.v = !crate::vpsdesk_channel_probe::lab_mouse_requested();
+        self.config.disable_clipboard.v = true;
+        self.config.disable_audio.v = true;
+        self.config.enable_file_copy_paste.v = false;
+    }
+
     /// Initialize the login config handler.
     ///
     /// # Arguments

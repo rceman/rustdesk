@@ -146,6 +146,29 @@ pub fn start(args: &mut [String]) {
         };
         let id = id.to_owned();
         let pass = iter.next().unwrap_or(&"".to_owned()).clone();
+        #[cfg(target_os = "linux")]
+        let pass = if cmd == "--connect"
+            && std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some()
+        {
+            let mut line = String::new();
+            let mut reader = std::io::BufReader::new(std::io::Read::take(
+                std::io::stdin().lock(),
+                1025,
+            ));
+            if std::io::BufRead::read_line(&mut reader, &mut line).is_err()
+                || line.len() > 1024
+                || !line.ends_with('\n')
+            {
+                return;
+            }
+            line.truncate(line.trim_end_matches(['\r', '\n']).len());
+            if line.is_empty() {
+                return;
+            }
+            line
+        } else {
+            pass
+        };
         let args: Vec<String> = iter.map(|x| x.clone()).collect();
         frame.set_title(&id);
         frame.register_behavior("native-remote", move || {

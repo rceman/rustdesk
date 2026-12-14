@@ -688,6 +688,20 @@ fn start_grab_loop() {
         EventType::KeyPress(key) | EventType::KeyRelease(key) => {
             let is_press = matches!(event.event_type, EventType::KeyPress(_));
             if let Key::Unknown(keycode) = key {
+                #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                if is_press && crate::vpsdesk_channel_probe::lab_keyboard_requested() {
+                    if let Some(name) = event.unicode.as_ref().and_then(|u| u.name.as_deref()) {
+                        if !name.is_empty() && name.len() <= 8 && !name.chars().any(|c| c.is_control()) {
+                            let mut key_event = KeyEvent::new();
+                            key_event.set_seq(name.to_owned());
+                            key_event.down = true;
+                            send_key_event(&key_event);
+                        }
+                    }
+                } else {
+                    log::error!("rdev get unknown key, keycode is {:?}", keycode);
+                }
+                #[cfg(not(all(target_os = "linux", not(feature = "flutter"))))]
                 log::error!("rdev get unknown key, keycode is {:?}", keycode);
             } else {
                 #[cfg(feature = "flutter")]

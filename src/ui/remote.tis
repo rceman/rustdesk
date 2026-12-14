@@ -209,7 +209,7 @@ function handler.onMouse(evt)
             }
         } 
     }
-    if (!got_mouse_control) {
+    if (!got_mouse_control && !handler.vpsdesk_canvas_enabled()) {
         if (Math.abs(evt.x - cur_local_x) > 12 || Math.abs(evt.y - cur_local_y) > 12) {
             got_mouse_control = true;
         } else {
@@ -338,7 +338,7 @@ function handler.onMouse(evt)
     }
     var x = evt.x;
     var y = evt.y;
-    if (mask != 0) {
+    if (mask != 0 && !handler.vpsdesk_canvas_enabled()) {
         // to gain control of the mouse, user must move mouse
         if (cur_x != x || cur_y != y) {
             return keyboard_enabled;
@@ -493,6 +493,28 @@ function self.ready() {
     if (!is_port_forward) connecting();
     if (is_file_transfer) initializeFileTransfer();
     if (is_port_forward) initializePortForward();
+    if (!is_file_transfer && !is_port_forward && handler.vpsdesk_canvas_enabled()) {
+        self.timer(250ms, function() {
+            if (!display_width || !display_height || display_scale != 1.0 ||
+                handler.get_view_style() != "original" ||
+                scroll_body.scroll(#top) != 0 || scroll_body.scroll(#left) != 0 ||
+                $(#msgbox > div)) {
+                handler.vpsdesk_canvas(0, 0, 0, 0);
+                return true;
+            }
+            var (x, y, w, h) = handler.box(#rectw, #border, #screen);
+            if (w != display_width || h != display_height || x < 0 || y < 0) {
+                handler.vpsdesk_canvas(0, 0, 0, 0);
+            } else {
+                if (!entered && handler.vpsdesk_keyboard_enabled()) {
+                    entered = true;
+                    handler.enter(handler.get_keyboard_mode());
+                }
+                handler.vpsdesk_canvas(x.toInteger(), y.toInteger(), w.toInteger(), h.toInteger());
+            }
+            return true;
+        });
+    }
 }
 
 var workarea_offset = 0;

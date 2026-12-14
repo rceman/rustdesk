@@ -35,6 +35,8 @@ lazy_static::lazy_static! {
 #[derive(Clone, Default)]
 pub struct SciterHandler {
     element: Arc<Mutex<Option<Element>>>,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    vpsdesk_probe: Arc<Mutex<Option<crate::vpsdesk_channel_probe::ChannelProbe>>>,
     close_state: HashMap<String, String>,
 }
 
@@ -297,6 +299,20 @@ impl InvokeUiSession for SciterHandler {
             .map(|v| v.render_frame(&rgba.raw).ok());
     }
 
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_present(&self, _display: usize, rgba: &mut scrap::ImageRgb) -> bool {
+        VIDEO
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|v| v.render_frame(&rgba.raw).is_ok())
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_bind_probe(&self, probe: crate::vpsdesk_channel_probe::ChannelProbe) {
+        *self.vpsdesk_probe.lock().unwrap() = Some(probe);
+    }
+
     fn set_peer_info(&self, pi: &PeerInfo) {
         let mut pi_sciter = Value::map();
         pi_sciter.set_item("username", pi.username.clone());
@@ -554,6 +570,9 @@ impl sciter::EventHandler for SciterSession {
         fn add_port_forward(i32, String, i32);
         fn save_size(i32, i32, i32, i32);
         fn get_view_style();
+        fn vpsdesk_canvas_enabled();
+        fn vpsdesk_keyboard_enabled();
+        fn vpsdesk_canvas(i32, i32, i32, i32);
         fn get_image_quality();
         fn get_custom_image_quality();
         fn save_view_style(String);
@@ -589,6 +608,25 @@ impl sciter::EventHandler for SciterSession {
 }
 
 impl SciterSession {
+    pub fn vpsdesk_canvas_enabled(&self) -> bool {
+        cfg!(target_os = "linux") && std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some()
+    }
+
+    pub fn vpsdesk_keyboard_enabled(&self) -> bool {
+        self.vpsdesk_canvas_enabled() && crate::vpsdesk_channel_probe::lab_keyboard_requested()
+    }
+
+    pub fn vpsdesk_canvas(&self, x: i32, y: i32, w: i32, h: i32) {
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if let Ok(probe) = self.ui_handler.vpsdesk_probe.try_lock() {
+            if let Some(probe) = probe.as_ref() {
+                probe.canvas([x, y, w, h]);
+            }
+        }
+        #[cfg(not(all(target_os = "linux", not(feature = "flutter"))))]
+        let _ = (x, y, w, h);
+    }
+
     pub fn new(cmd: String, id: String, password: String, args: Vec<String>) -> Self {
         let force_relay = args.contains(&"--relay".to_string());
         let session: Session<SciterHandler> = Session {
@@ -613,11 +651,18 @@ impl SciterSession {
             ConnType::DEFAULT_CONN
         };
 
+        #[cfg(target_os = "linux")]
+        let vpsdesk_lab = conn_type == ConnType::DEFAULT_CONN
+            && std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some();
         session
             .lc
             .write()
             .unwrap()
             .initialize(id, conn_type, None, force_relay, None, None, None);
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if vpsdesk_lab {
+            session.lc.write().unwrap().vpsdesk_lab_permissions();
+        }
 
         Self(session)
     }
