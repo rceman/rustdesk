@@ -35,6 +35,8 @@ lazy_static::lazy_static! {
 #[derive(Clone, Default)]
 pub struct SciterHandler {
     element: Arc<Mutex<Option<Element>>>,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    vpsdesk_probe: Arc<Mutex<Option<crate::vpsdesk_channel_probe::ChannelProbe>>>,
     close_state: HashMap<String, String>,
 }
 
@@ -114,6 +116,166 @@ impl SciterHandler {
         } else {
             None
         }
+    }
+}
+
+
+#[cfg(all(target_os = "linux", feature = "linux-pkg-config"))]
+fn vpsdesk_own_window(
+    conn: &x11rb::rust_connection::RustConnection,
+) -> Option<u32> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _};
+    // get_hwnd() returns a GTK widget pointer, not an XID. The client owns
+    // exactly one mapped toplevel on :100 -> find it via _NET_WM_PID and pick
+    // the largest candidate.
+    let root = conn.setup().roots[0].root;
+    let pid = std::process::id();
+    let tree = conn.query_tree(root).ok()?.reply().ok()?;
+    let mut best: Option<(u32, u32)> = None;
+    for w in tree.children {
+        let net_pid_atom = conn
+            .intern_atom(false, b"_NET_WM_PID")
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|a| a.atom);
+        let Some(net_pid) = net_pid_atom else { continue };
+        let owner = conn
+            .get_property(false, w, net_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let Some(prop) = owner else { continue };
+        if prop.value32().and_then(|mut it| it.next()) != Some(pid) {
+            continue;
+        }
+        if let Some(g) = conn.get_geometry(w).ok().and_then(|c| c.reply().ok()) {
+            let area = g.width as u32 * g.height as u32;
+            if area > 40000 && best.map_or(true, |(_, a)| area > a) {
+                best = Some((w, area));
+            }
+        }
+    }
+    best.map(|(w, _)| w)
+}
+
+#[cfg(all(target_os = "linux", feature = "linux-pkg-config"))]
+impl SciterHandler {
+    // Canvas evidence for the observer channel. sciter-js runs JS only, so the
+    // TIS reporter in remote.tis never executes; report from Rust instead:
+    // painted foreground rect of video#handler (letterbox-aware) translated to
+    // absolute :100 coordinates. Emits [0;4] unless the frame paints at native
+    // size, and resizes the window toward native size (adaptSize equivalent).
+    fn vpsdesk_canvas_report(&self, fw: i32, fh: i32) {
+        use sciter::dom::ELEMENT_AREAS;
+        use std::sync::OnceLock;
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        static X11: OnceLock<Option<x11rb::rust_connection::RustConnection>> = OnceLock::new();
+        let probe = match self.vpsdesk_probe.try_lock().ok().and_then(|g| g.clone()) {
+            Some(p) => p,
+            None => return,
+        };
+        let Some(mut e) = self.element.lock().unwrap().clone() else {
+            eprintln!("[vpsdesk-canvas] no element");
+            return;
+        };
+        let root_rel = ELEMENT_AREAS::VIEW_RELATIVE as u32;
+        let border = e
+            .get_location(root_rel | ELEMENT_AREAS::BORDER_BOX as u32)
+            .unwrap_or_default();
+        let fore = e
+            .get_location(root_rel | ELEMENT_AREAS::FORE_IMAGE_AREA as u32)
+            .unwrap_or_default();
+        let has_fore = fore.right > fore.left && fore.bottom > fore.top;
+        let (pw, ph, fx, fy) = if has_fore {
+            (fore.right - fore.left, fore.bottom - fore.top, fore.left, fore.top)
+        } else {
+            (border.right - border.left, border.bottom - border.top, 0, 0)
+        };
+        static LAST: std::sync::Mutex<Option<(i32,i32,i32,i32,i32,i32)>> = std::sync::Mutex::new(None);
+        {
+            let cur = (fw, fh, border.right - border.left, border.bottom - border.top, pw, ph);
+            let mut last = LAST.lock().unwrap();
+            if *last != Some(cur) {
+                *last = Some(cur);
+                eprintln!("[vpsdesk-canvas] frame={fw}x{fh} border={}x{} fore_ok={} painted={pw}x{ph}",
+                    border.right - border.left, border.bottom - border.top, has_fore);
+            }
+        }
+        let conn = match X11
+            .get_or_init(|| x11rb::connect(None).ok().map(|(c, _)| c))
+            .as_ref()
+        {
+            Some(c) => c,
+            None => {
+                eprintln!("[vpsdesk-canvas] x11 connect failed");
+                probe.canvas([0, 0, 0, 0]);
+                return;
+            }
+        };
+        let Some(xid) = vpsdesk_own_window(conn) else {
+            probe.canvas([0, 0, 0, 0]);
+            return;
+        };
+        let screen = conn.setup().roots[0].clone();
+        let (sw, sh) = (screen.width_in_pixels as u32, screen.height_in_pixels as u32);
+        // Painted must match the native frame (original view); the window must
+        // additionally fit on the X screen for the capture fence to accept it.
+        // Element is centered by margin:* and does not track window size, so
+        // pin it to the native frame dims; also keep the window on screen.
+        let win_over = conn
+            .get_geometry(xid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|g| g.width as u32 > sw || g.height as u32 > sh)
+            .unwrap_or(false);
+        // Painted region settles 1px off the style size (rounding); accept
+        // +-8px around the native frame and emit the painted rect itself.
+        if (pw - fw).abs() > 8 || (ph - fh).abs() > 8 {
+            eprintln!("[vpsdesk-canvas] pin element {fw}x{fh} (painted {pw}x{ph})");
+            let _ = e.set_style_attribute("width", &format!("{fw}px"));
+            let _ = e.set_style_attribute("height", &format!("{fh}px"));
+            probe.canvas([0, 0, 0, 0]);
+            return;
+        }
+        // Window must contain the pinned element (canvas has to sit inside
+        // the outer window rect): grow it to painted + chrome, clamped to
+        // the screen.
+        let win_need = conn
+            .get_geometry(xid)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|g| {
+                let want_w = (pw as u32 + 32).min(sw);
+                let want_h = (ph as u32 + 96).min(sh);
+                (g.width as u32 != want_w || g.height as u32 != want_h, want_w, want_h)
+            });
+        if let Some((true, want_w, want_h)) = win_need {
+            eprintln!("[vpsdesk-canvas] fit window {want_w}x{want_h}");
+            let aux = x11rb::protocol::xproto::ConfigureWindowAux::new()
+                .width(want_w)
+                .height(want_h);
+            let _ = conn.configure_window(xid, &aux);
+            let _ = conn.flush();
+            probe.canvas([0, 0, 0, 0]);
+            return;
+        }
+        if win_over {
+            probe.canvas([0, 0, 0, 0]);
+            return;
+        }
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| eprintln!("[vpsdesk-canvas] emit canvas {fw}x{fh} border={}+{}", border.left, border.top));
+        let root = conn.setup().roots[0].root;
+        let Some(abs) = conn
+            .translate_coordinates(xid, root, 0, 0)
+            .ok()
+            .and_then(|c| c.reply().ok())
+        else {
+            probe.canvas([0, 0, 0, 0]);
+            return;
+        };
+        probe.canvas([abs.dst_x as i32 + fx, abs.dst_y as i32 + fy, pw, ph]);
     }
 }
 
@@ -295,6 +457,22 @@ impl InvokeUiSession for SciterHandler {
             .unwrap()
             .as_mut()
             .map(|v| v.render_frame(&rgba.raw).ok());
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_present(&self, _display: usize, rgba: &mut scrap::ImageRgb) -> bool {
+        let ok = VIDEO
+            .lock()
+            .unwrap()
+            .as_mut()
+            .is_some_and(|v| v.render_frame(&rgba.raw).is_ok());
+        self.vpsdesk_canvas_report(rgba.w as i32, rgba.h as i32);
+        ok
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_bind_probe(&self, probe: crate::vpsdesk_channel_probe::ChannelProbe) {
+        *self.vpsdesk_probe.lock().unwrap() = Some(probe);
     }
 
     fn set_peer_info(&self, pi: &PeerInfo) {
@@ -554,6 +732,9 @@ impl sciter::EventHandler for SciterSession {
         fn add_port_forward(i32, String, i32);
         fn save_size(i32, i32, i32, i32);
         fn get_view_style();
+        fn vpsdesk_canvas_enabled();
+        fn vpsdesk_keyboard_enabled();
+        fn vpsdesk_canvas(i32, i32, i32, i32);
         fn get_image_quality();
         fn get_custom_image_quality();
         fn save_view_style(String);
@@ -589,6 +770,25 @@ impl sciter::EventHandler for SciterSession {
 }
 
 impl SciterSession {
+    pub fn vpsdesk_canvas_enabled(&self) -> bool {
+        cfg!(target_os = "linux") && std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some()
+    }
+
+    pub fn vpsdesk_keyboard_enabled(&self) -> bool {
+        self.vpsdesk_canvas_enabled() && crate::vpsdesk_channel_probe::lab_keyboard_requested()
+    }
+
+    pub fn vpsdesk_canvas(&self, x: i32, y: i32, w: i32, h: i32) {
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if let Ok(probe) = self.ui_handler.vpsdesk_probe.try_lock() {
+            if let Some(probe) = probe.as_ref() {
+                probe.canvas([x, y, w, h]);
+            }
+        }
+        #[cfg(not(all(target_os = "linux", not(feature = "flutter"))))]
+        let _ = (x, y, w, h);
+    }
+
     pub fn new(cmd: String, id: String, password: String, args: Vec<String>) -> Self {
         let force_relay = args.contains(&"--relay".to_string());
         let session: Session<SciterHandler> = Session {
@@ -613,11 +813,18 @@ impl SciterSession {
             ConnType::DEFAULT_CONN
         };
 
+        #[cfg(target_os = "linux")]
+        let vpsdesk_lab = conn_type == ConnType::DEFAULT_CONN
+            && std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some();
         session
             .lc
             .write()
             .unwrap()
             .initialize(id, conn_type, None, force_relay, None, None, None);
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if vpsdesk_lab {
+            session.lc.write().unwrap().vpsdesk_lab_permissions();
+        }
 
         Self(session)
     }

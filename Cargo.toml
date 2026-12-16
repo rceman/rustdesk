@@ -31,7 +31,7 @@ hwcodec = ["scrap/hwcodec"]
 vram = ["scrap/vram"]
 mediacodec = ["scrap/mediacodec"]
 plugin_framework = []
-linux-pkg-config = ["magnum-opus/linux-pkg-config", "scrap/linux-pkg-config"]
+linux-pkg-config = ["magnum-opus/linux-pkg-config", "scrap/linux-pkg-config", "dep:x11rb"]
 unix-file-copy-paste = [
     "dep:x11-clipboard",
     "dep:x11rb",

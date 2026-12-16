@@ -83,6 +83,17 @@ pub struct Remote<T: InvokeUiSession> {
     chroma: Arc<RwLock<Option<Chroma>>>,
     last_record_state: bool,
     sent_close_reason: bool,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    vpsdesk_channel: Option<(
+        String,
+        u32,
+        bool,
+        Option<crate::vpsdesk_channel_probe::ChannelProbe>,
+    )>,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    vpsdesk_input: Option<crate::vpsdesk_channel_probe::LabInput>,
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    lab_input_buf: Vec<u8>,
 }
 
 #[derive(Default)]
@@ -132,6 +143,12 @@ impl<T: InvokeUiSession> Remote<T> {
             chroma: Default::default(),
             last_record_state: false,
             sent_close_reason: false,
+            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+            vpsdesk_channel: None,
+            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+            vpsdesk_input: None,
+            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+            lab_input_buf: vec![0u8; 2048],
         }
     }
 
@@ -187,6 +204,39 @@ impl<T: InvokeUiSession> Remote<T> {
                 let is_secured = peer.is_secured();
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
+                #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                {
+                    let owner_channel = std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some()
+                        && std::env::var_os("VPSDESK_CHANNEL_NONCE").is_some();
+                    let permitted = conn_type == ConnType::DEFAULT_CONN
+                        && crate::vpsdesk_channel_probe::bind_permitted(
+                            owner_channel, is_secured, pk.is_some(),
+                        );
+                    eprintln!(
+                        "vpsdesk-channel bind default_conn={} is_secured={} has_pk={} owner_env={} permitted={}",
+                        conn_type == ConnType::DEFAULT_CONN,
+                        is_secured,
+                        pk.is_some(),
+                        owner_channel,
+                        permitted
+                    );
+                    if permitted {
+                        self.vpsdesk_channel =
+                            Some((self.handler.get_id(), round, false, None));
+                    }
+                    eprintln!(
+                        "vpsdesk-channel bound={}",
+                        self.vpsdesk_channel.is_some()
+                    );
+                    if let Some(sock) = std::env::var_os("VPSDESK_CHANNEL_SOCKET") {
+                        self.vpsdesk_input =
+                            crate::vpsdesk_channel_probe::LabInput::bind(&sock);
+                        eprintln!(
+                            "vpsdesk-lab-input bound={}",
+                            self.vpsdesk_input.is_some()
+                        );
+                    }
+                }
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -276,6 +326,19 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
+                        lab_pkt = async {
+                            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                            if let Some(s) = &self.vpsdesk_input {
+                                return s.recv(&mut self.lab_input_buf).await;
+                            }
+                            std::future::pending::<Option<usize>>().await
+                        } => {
+                            #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                            if let Some(n) = lab_pkt {
+                                let pkt = self.lab_input_buf[..n].to_vec();
+                                self.handle_lab_input(&pkt, &mut peer).await;
+                            }
+                        }
                         _msg = rx_clip_client.recv() => {
                             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                             self.handle_local_clipboard_msg(&mut peer, _msg).await;
@@ -362,6 +425,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&self, round: u32) {
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        if let Some((_, _, _, Some(p))) = &self.vpsdesk_channel {
+            p.end();
+        }
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -550,6 +617,145 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn lab_gate(&self, peer: &Stream) -> bool {
+        let ready = self
+            .vpsdesk_channel
+            .as_ref()
+            .and_then(|(_, _, _, probe)| probe.as_ref())
+            .is_some_and(|probe| probe.mouse_ready());
+        self.is_connected
+            && peer.is_secured()
+            && ready
+            && *self.handler.server_keyboard_enabled.read().unwrap()
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    async fn lab_send_key(
+        &mut self,
+        peer: &mut Stream,
+        evt: hbb_common::message_proto::KeyEvent,
+    ) {
+        let req = crate::vpsdesk_channel_probe::lab_keyboard_requested();
+        let gate = self.lab_gate(peer);
+        let pkt_ok = crate::vpsdesk_channel_probe::lab_keyboard_packet(&evt);
+        eprintln!("vpsdesk-lab-key req={} gate={} pkt={}", req, gate, pkt_ok);
+        if !req || !gate || !pkt_ok {
+            return;
+        }
+        let mut msg = Message::new();
+        msg.set_key_event(evt);
+        allow_err!(peer.send(&msg).await);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    async fn lab_send_mouse(
+        &mut self,
+        peer: &mut Stream,
+        evt: hbb_common::message_proto::MouseEvent,
+    ) {
+        if !crate::vpsdesk_channel_probe::lab_mouse_requested()
+            || !self.lab_gate(peer)
+            || !crate::vpsdesk_channel_probe::lab_mouse_packet(&evt)
+        {
+            return;
+        }
+        let mut msg = Message::new();
+        msg.set_mouse_event(evt);
+        allow_err!(peer.send(&msg).await);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    async fn handle_lab_input(&mut self, pkt: &[u8], peer: &mut Stream) {
+        eprintln!("vpsdesk-lab-input recv {} bytes: {}", pkt.len(), String::from_utf8_lossy(&pkt[..pkt.len().min(200)]));
+        use crate::common::input::{
+            MOUSE_BUTTON_LEFT, MOUSE_BUTTON_RIGHT, MOUSE_TYPE_DOWN, MOUSE_TYPE_MOVE,
+            MOUSE_TYPE_UP, MOUSE_TYPE_WHEEL,
+        };
+        use hbb_common::message_proto::{ControlKey, KeyEvent, MouseEvent};
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(pkt) else {
+            return;
+        };
+        let op = v.get("op").and_then(|x| x.as_str()).unwrap_or("");
+        let mode = crate::keyboard::get_keyboard_mode_enum(
+            &self.handler.lc.read().unwrap().keyboard_mode,
+        );
+        match op {
+            "char" => {
+                let cp = v.get("cp").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                if let Some(c) = char::from_u32(cp) {
+                    let mut e = KeyEvent::new();
+                    e.set_seq(c.to_string());
+                    e.down = true;
+                    e.mode = hbb_common::message_proto::KeyboardMode::Translate.into();
+                    self.lab_send_key(peer, e).await;
+                }
+            }
+            "key" => {
+                let name = v.get("key").and_then(|x| x.as_str()).unwrap_or("");
+                let mut it = name.split('+');
+                let base = it.next_back().unwrap_or("");
+                let Some(ck) = lab_control_key(base) else {
+                    return;
+                };
+                let mods: Vec<ControlKey> = it
+                    .filter_map(|m| match m {
+                        "Ctrl" => Some(ControlKey::Control),
+                        "Shift" => Some(ControlKey::Shift),
+                        "Alt" => Some(ControlKey::Alt),
+                        "Super" => Some(ControlKey::Meta),
+                        _ => None,
+                    })
+                    .collect();
+                for down in [true, false] {
+                    let mut e = KeyEvent::new();
+                    e.set_control_key(ck);
+                    e.modifiers = mods.iter().map(|m| (*m).into()).collect();
+                    e.down = down;
+                    e.mode = hbb_common::message_proto::KeyboardMode::Legacy.into();
+                    self.lab_send_key(peer, e).await;
+                }
+            }
+            "move" => {
+                let x = v.get("x").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+                let y = v.get("y").and_then(|x| x.as_i64()).unwrap_or(-1) as i32;
+                let mut e = MouseEvent::new();
+                e.mask = MOUSE_TYPE_MOVE;
+                e.x = x;
+                e.y = y;
+                self.lab_send_mouse(peer, e).await;
+            }
+            "click" => {
+                let x = v.get("x").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let y = v.get("y").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let btn = if v.get("button").and_then(|x| x.as_i64()).unwrap_or(1) == 3 {
+                    MOUSE_BUTTON_RIGHT
+                } else {
+                    MOUSE_BUTTON_LEFT
+                };
+                let mut mv = MouseEvent::new();
+                mv.mask = MOUSE_TYPE_MOVE;
+                mv.x = x;
+                mv.y = y;
+                self.lab_send_mouse(peer, mv).await;
+                for kind in [MOUSE_TYPE_DOWN, MOUSE_TYPE_UP] {
+                    let mut e = MouseEvent::new();
+                    e.mask = (btn << 3) | kind;
+                    self.lab_send_mouse(peer, e).await;
+                }
+            }
+            "scroll" => {
+                let y = v.get("ticks").and_then(|x| x.as_i64()).unwrap_or(0) as i32;
+                let mut e = MouseEvent::new();
+                e.mask = MOUSE_TYPE_WHEEL;
+                e.y = y.clamp(-10, 10);
+                self.lab_send_mouse(peer, e).await;
+            }
+            _ => {}
+        }
+    }
+
     async fn send_close_reason(&mut self, peer: &mut Stream, reason: &str) {
         if self.sent_close_reason {
             return;
@@ -578,6 +784,39 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.check_clipboard_file_context();
             }
             Data::Message(msg) => {
+                #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                if std::env::var_os("VPSDESK_CHANNEL_SOCKET").is_some() {
+                    match &msg.union {
+                        Some(message::Union::MouseEvent(event)) => {
+                            let ready = self.vpsdesk_channel.as_ref()
+                                .and_then(|(_, _, _, probe)| probe.as_ref())
+                                .is_some_and(|probe| probe.mouse_ready());
+                            if !crate::vpsdesk_channel_probe::lab_mouse_requested()
+                                || !self.is_connected || !peer.is_secured() || !ready
+                                || !*self.handler.server_keyboard_enabled.read().unwrap()
+                                || !crate::vpsdesk_channel_probe::lab_mouse_packet(event)
+                            {
+                                return true;
+                            }
+                        }
+                        Some(message::Union::KeyEvent(event)) => {
+                            let ready = self.vpsdesk_channel.as_ref()
+                                .and_then(|(_, _, _, probe)| probe.as_ref())
+                                .is_some_and(|probe| probe.mouse_ready());
+                            if !crate::vpsdesk_channel_probe::lab_keyboard_requested()
+                                || !self.is_connected || !peer.is_secured() || !ready
+                                || !*self.handler.server_keyboard_enabled.read().unwrap()
+                                || !crate::vpsdesk_channel_probe::lab_keyboard_packet(event)
+                            {
+                                return true;
+                            }
+                        }
+                        Some(message::Union::PointerDeviceEvent(_)) => {
+                            return true;
+                        }
+                        _ => {}
+                    }
+                }
                 match &msg.union {
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
@@ -1448,6 +1687,33 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
 
                         self.is_connected = true;
+                        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                        if let Some((peer_id, round, attempted, probe)) =
+                            &mut self.vpsdesk_channel
+                        {
+                            if !*attempted {
+                                *attempted = true;
+                                eprintln!(
+                                    "vpsdesk-channel probe-open peer={} round={} socket={:?}",
+                                    peer_id,
+                                    round,
+                                    std::env::var_os("VPSDESK_CHANNEL_SOCKET")
+                                );
+                                *probe = crate::vpsdesk_channel_probe::ChannelProbe::open(
+                                    peer_id, *round,
+                                );
+                                eprintln!(
+                                    "vpsdesk-channel probe-open result={}",
+                                    probe.is_some()
+                                );
+                                if let Some(p) = probe {
+                                    p.login();
+                                    self.handler
+                                        .ui_handler
+                                        .vpsdesk_bind_probe(p.clone());
+                                }
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -2014,6 +2280,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
+                    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                    if !t.from_client {
+                        if let Some((_, _, _, Some(p))) = &self.vpsdesk_channel {
+                            p.heartbeat();
+                        }
+                    }
                     self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
@@ -2437,6 +2709,11 @@ impl<T: InvokeUiSession> Remote<T> {
             discard_queue: discard_queue.clone(),
         };
         let handler = self.handler.ui_handler.clone();
+        #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+        let channel_probe = self
+            .vpsdesk_channel
+            .as_ref()
+            .and_then(|(_, _, _, p)| p.clone());
         crate::client::start_video_thread(
             self.handler.clone(),
             display,
@@ -2451,6 +2728,13 @@ impl<T: InvokeUiSession> Remote<T> {
                   pixelbuffer: bool| {
                 *frame_count.write().unwrap() += 1;
                 if pixelbuffer {
+                    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+                    if let Some(p) = &channel_probe {
+                        if handler.vpsdesk_present(display, data) {
+                            p.presented();
+                        }
+                        return;
+                    }
                     handler.on_rgba(display, data);
                 } else {
                     #[cfg(all(feature = "vram", feature = "flutter"))]
@@ -2546,4 +2830,40 @@ impl Drop for VideoThread {
         // since channels are buffered, messages sent before the disconnect will still be properly received.
         *self.discard_queue.write().unwrap() = true;
     }
+}
+
+#[cfg(all(target_os = "linux", not(feature = "flutter")))]
+fn lab_control_key(name: &str) -> Option<hbb_common::message_proto::ControlKey> {
+    use hbb_common::message_proto::ControlKey;
+    Some(match name {
+        "Enter" => ControlKey::Return,
+        "Tab" => ControlKey::Tab,
+        "Escape" => ControlKey::Escape,
+        "BackSpace" => ControlKey::Backspace,
+        "Delete" => ControlKey::Delete,
+        "Space" => ControlKey::Space,
+        "Up" => ControlKey::UpArrow,
+        "Down" => ControlKey::DownArrow,
+        "Left" => ControlKey::LeftArrow,
+        "Right" => ControlKey::RightArrow,
+        "PageUp" => ControlKey::PageUp,
+        "PageDown" => ControlKey::PageDown,
+        "Home" => ControlKey::Home,
+        "End" => ControlKey::End,
+        "Insert" => ControlKey::Insert,
+        "Super" => ControlKey::Meta,
+        "F1" => ControlKey::F1,
+        "F2" => ControlKey::F2,
+        "F3" => ControlKey::F3,
+        "F4" => ControlKey::F4,
+        "F5" => ControlKey::F5,
+        "F6" => ControlKey::F6,
+        "F7" => ControlKey::F7,
+        "F8" => ControlKey::F8,
+        "F9" => ControlKey::F9,
+        "F10" => ControlKey::F10,
+        "F11" => ControlKey::F11,
+        "F12" => ControlKey::F12,
+        _ => return None,
+    })
 }

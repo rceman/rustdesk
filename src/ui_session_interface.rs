@@ -1723,6 +1723,13 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn job_progress(&self, id: i32, file_num: i32, speed: f64, finished_size: f64);
     fn adapt_size(&self);
     fn on_rgba(&self, display: usize, rgba: &mut scrap::ImageRgb);
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_present(&self, display: usize, rgba: &mut scrap::ImageRgb) -> bool {
+        self.on_rgba(display, rgba);
+        false
+    }
+    #[cfg(all(target_os = "linux", not(feature = "flutter")))]
+    fn vpsdesk_bind_probe(&self, _probe: crate::vpsdesk_channel_probe::ChannelProbe) {}
     fn msgbox(&self, msgtype: &str, title: &str, text: &str, link: &str, retry: bool);
     #[cfg(any(target_os = "android", target_os = "ios"))]
     fn clipboard(&self, content: String);

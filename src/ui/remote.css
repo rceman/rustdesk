@@ -44,3 +44,17 @@ table#remote-folder-view {
 table#local-folder-view {
     context-menu: selector(menu#local-folder-view);
 }
+
+/* sgs fix 2026-11-25: fill viewport, hide header (sciter scale workaround) */
+header {
+    display: none !important;
+}
+
+div#video-wrapper {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+}
+
+body { margin: 0 !important; }
