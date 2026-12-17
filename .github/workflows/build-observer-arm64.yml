@@ -1,0 +1,38 @@
+name: build-observer-arm64
+
+on:
+  workflow_dispatch:
+
+env:
+  RUST_VERSION: "1.75"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y                clang                cmake                curl                git                g++                libayatana-appindicator3-dev                libasound2-dev                libc6-dev                libclang-dev                libunwind-dev                libgstreamer1.0-dev                libgstreamer-plugins-base1.0-dev                libgtk-3-dev                libpam0g-dev                libpulse-dev                libxcb-randr0-dev                libxcb-shape0-dev                libxcb-xfixes0-dev                libxdo-dev                libxfixes-dev                llvm-dev                nasm                ninja-build                pkg-config                wget
+
+      - name: Checkout source code
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install rust
+        uses: dtolnay/rust-toolchain@1.75.0
+        with:
+          target: aarch64-unknown-linux-gnu
+
+      - name: Build observer client (sciter/inline, release)
+        run: |
+          cargo build --release --features inline
+          ls -la target/release/rustdesk
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustdesk-observer-arm64-release
+          path: target/release/rustdesk
+          retention-days: 14
