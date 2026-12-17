@@ -23,8 +23,12 @@ fn main() {
     feature = "headless"
 ))]
 fn main() {
-    eprintln!("rustdesk headless observer bootstrap is not implemented yet (slice B)");
-    std::process::exit(2);
+    if let Some(args) = librustdesk::core_main::core_main() {
+        let code = librustdesk::headless::run(&args);
+        librustdesk::common::global_clean();
+        std::process::exit(code);
+    }
+    librustdesk::common::global_clean();
 }
 
 #[cfg(not(any(
