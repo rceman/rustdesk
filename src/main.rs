@@ -3,6 +3,7 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(not(feature = "headless"))]
 use librustdesk::*;
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -16,10 +17,21 @@ fn main() {
     common::global_clean();
 }
 
+#[cfg(all(
+    not(any(target_os = "android", target_os = "ios")),
+    not(feature = "flutter"),
+    feature = "headless"
+))]
+fn main() {
+    eprintln!("rustdesk headless observer bootstrap is not implemented yet (slice B)");
+    std::process::exit(2);
+}
+
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
-    feature = "flutter"
+    feature = "flutter",
+    feature = "headless"
 )))]
 fn main() {
     #[cfg(all(windows, not(feature = "inline")))]

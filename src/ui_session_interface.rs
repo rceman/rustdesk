@@ -691,9 +691,9 @@ impl<T: InvokeUiSession> Session<T> {
 
     #[cfg(not(feature = "flutter"))]
     pub fn get_chatbox(&self) -> String {
-        #[cfg(feature = "inline")]
+        #[cfg(all(feature = "inline", not(feature = "headless")))]
         return crate::ui::inline::get_chatbox();
-        #[cfg(not(feature = "inline"))]
+        #[cfg(not(all(feature = "inline", not(feature = "headless"))))]
         return "".to_owned();
     }
 

@@ -1,3 +1,12 @@
+#[cfg(all(feature = "flutter", feature = "headless"))]
+compile_error!("features `flutter` and `headless` are mutually exclusive");
+
+#[cfg(all(feature = "sciter", feature = "headless"))]
+compile_error!("feature `headless` excludes `sciter`; use --no-default-features");
+
+#[cfg(all(feature = "headless", not(target_os = "linux")))]
+compile_error!("feature `headless` is currently supported only on linux");
+
 mod keyboard;
 /// cbindgen:ignore
 pub mod platform;
@@ -24,9 +33,13 @@ pub mod ipc;
 #[cfg(not(any(
     target_os = "android",
     target_os = "ios",
-    feature = "flutter"
+    feature = "flutter",
+    feature = "headless"
 )))]
 pub mod ui;
+
+#[cfg(all(target_os = "linux", feature = "headless", not(feature = "flutter")))]
+pub mod headless;
 mod version;
 pub use version::*;
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]

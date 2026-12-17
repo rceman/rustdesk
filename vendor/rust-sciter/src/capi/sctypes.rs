@@ -45,7 +45,7 @@ pub type LPCVOID = *const VOID;
 pub type BOOL = i32;
 
 #[cfg(not(windows))]
-pub type BOOL = i8;
+pub type BOOL = i32;
 
 pub type PBOOL = *mut BOOL;
 

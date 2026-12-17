@@ -179,7 +179,7 @@ impl ChannelProbe {
         let Ok(mut last) = self.0.last_heartbeat.try_lock() else {
             return;
         };
-        if last.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) && self.emit("peer_heartbeat")
+        if last.as_ref().map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) && self.emit("peer_heartbeat")
         {
             *last = Some(Instant::now());
         }
