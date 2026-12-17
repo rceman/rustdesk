@@ -69,7 +69,7 @@ pub(crate) fn bind_permitted(owner_channel: bool, is_secured: bool, has_peer_key
     is_secured && (has_peer_key || owner_channel)
 }
 
-fn monotonic_ns() -> Option<u64> {
+pub(crate) fn monotonic_ns() -> Option<u64> {
     use hbb_common::libc::{clock_gettime, timespec, CLOCK_MONOTONIC};
     let mut ts = timespec {
         tv_sec: 0,
@@ -89,10 +89,11 @@ pub(crate) struct ChannelProbe(Arc<Inner>);
 struct Inner {
     socket: UnixDatagram,
     prefix: String,
+    round: u32,
     enabled: AtomicBool,
     presented: AtomicBool,
     last_heartbeat: Mutex<Option<Instant>>,
-    canvas: Mutex<Option<(u32, [i32; 4], Instant)>>,
+    canvas: Mutex<Option<(u64, [i32; 4], Instant)>>,
 }
 impl ChannelProbe {
     pub(crate) fn open(peer: &str, round: u32) -> Option<Self> {
@@ -140,12 +141,17 @@ impl ChannelProbe {
         Some(Self(Arc::new(Inner {
             socket,
             prefix: format!("1 {nonce} {peer} {round}"),
+            round,
             enabled: AtomicBool::new(true),
             presented: AtomicBool::new(false),
             last_heartbeat: Mutex::new(None),
             canvas: Mutex::new(None),
         })))
     }
+    pub(crate) fn round(&self) -> u32 {
+        self.0.round
+    }
+
     fn emit(&self, state: &str) -> bool {
         let Some(ns) = monotonic_ns() else {
             return false;
@@ -184,15 +190,13 @@ impl ChannelProbe {
             *last = Some(Instant::now());
         }
     }
-    pub(crate) fn canvas(&self, mut rect: [i32; 4]) {
+    pub(crate) fn canvas(&self, rect: [i32; 4]) {
         if !self.0.enabled.load(Ordering::Acquire)
             || !self.0.presented.load(Ordering::Acquire)
         {
             return;
         }
-        if rect.iter().any(|v| !(0..=9999).contains(v)) || rect[2] == 0 || rect[3] == 0 {
-            rect = [0; 4];
-        }
+        let rect = Self::normalized_canvas_rect(rect);
         let Ok(mut previous) = self.0.canvas.try_lock() else {
             return;
         };
@@ -205,11 +209,43 @@ impl ChannelProbe {
             }
         };
         *previous = Some((revision, rect, Instant::now()));
+        drop(previous);
+        self.emit_canvas(rect, revision);
+    }
+
+    fn normalized_canvas_rect(mut rect: [i32; 4]) -> [i32; 4] {
+        if rect.iter().any(|v| !(0..=9999).contains(v)) || rect[2] == 0 || rect[3] == 0 {
+            rect = [0; 4];
+        }
+        rect
+    }
+
+    fn publish_canvas(&self, rect: [i32; 4], revision: u64) {
+        if !self.0.enabled.load(Ordering::Acquire)
+            || !self.0.presented.load(Ordering::Acquire)
+            || revision == 0
+        {
+            return;
+        }
+        let rect = Self::normalized_canvas_rect(rect);
+        let Ok(mut previous) = self.0.canvas.try_lock() else {
+            return;
+        };
+        *previous = Some((revision, rect, Instant::now()));
+        drop(previous);
+        self.emit_canvas(rect, revision);
+    }
+
+    fn emit_canvas(&self, rect: [i32; 4], revision: u64) {
         let Some(ns) = monotonic_ns() else { return; };
         let [x, y, w, h] = rect;
         let _ = self.0.socket.send(
             format!("{} canvas {ns} {revision} {x} {y} {w} {h}", self.0.prefix).as_bytes(),
         );
+    }
+
+    pub(crate) fn canvas_with_revision(&self, rect: [i32; 4], revision: u64) {
+        self.publish_canvas(rect, revision);
     }
     pub(crate) fn mouse_ready(&self) -> bool {
         if !self.0.enabled.load(Ordering::Acquire) || !self.0.presented.load(Ordering::Acquire) {
