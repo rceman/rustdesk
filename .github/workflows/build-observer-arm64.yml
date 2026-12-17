@@ -55,6 +55,22 @@ jobs:
         with:
           target: aarch64-unknown-linux-gnu
 
+      - name: Write libyuv.pc (Ubuntu libyuv-dev ships no pkg-config file)
+        run: |
+          sudo tee /usr/lib/aarch64-linux-gnu/pkgconfig/libyuv.pc > /dev/null <<'EOFPC'
+          prefix=/usr
+          exec_prefix=/usr
+          libdir=/usr/lib/aarch64-linux-gnu
+          includedir=/usr/include
+
+          Name: libyuv
+          Description: YUV scaling and conversion library
+          Version: 0.0~git202401110
+          Libs: -L/usr/lib/aarch64-linux-gnu -lyuv
+          Cflags: -I/usr/include
+          EOFPC
+          pkg-config --exists libyuv && echo libyuv-pc-ok
+
       - name: Build observer client (sciter/inline, release)
         run: |
           cargo build --release --features inline,linux-pkg-config
