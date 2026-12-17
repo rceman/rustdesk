@@ -1,6 +1,6 @@
-# Headless observer build — slice A
+# Headless observer build — slices A-C
 
-Status: x86_64 WSL compile gate passes (2026-12-17). This slice only proves the sciter-free compile. Bootstrap/connect logic is intentionally not implemented yet.
+Status: x86_64 WSL compile gate passes (2026-12-17). Slice B/C adds the sciter-free observer bootstrap and latest-frame publication transport.
 
 ## Toolchain
 
@@ -47,7 +47,7 @@ Finished dev [unoptimized + debuginfo] target(s) in 2.80s
 errors=0
 ```
 
-Warnings remain (mostly pre-existing dead-code warnings because the slice-A binary has no bootstrap), but there are zero compile errors.
+Warnings remain (mostly pre-existing dead-code warnings), but there are zero compile errors.
 
 ## Verifying sciter is absent
 
@@ -62,10 +62,14 @@ Expected: no output (grep exits nonzero). The feature wiring also makes `headles
 
 ## Current runtime state
 
-`cargo check` compiles the `rustdesk` binary in headless mode without compiling `src/ui.rs`, `src/ui/*`, or `vendor/rust-sciter`. Running the binary currently prints:
+`cargo check` compiles the `rustdesk` binary in headless mode without compiling `src/ui.rs`, `src/ui/*`, or `vendor/rust-sciter`. The headless binary accepts:
 
-```text
-rustdesk headless observer bootstrap is not implemented yet (slice B)
+```bash
+rustdesk --connect <peer-id> [extra connection args...]
 ```
 
-and exits with code 2. This is deliberate: slice A is compile-only; observer `--connect` bootstrap, stdin password handling, session construction, tmpfs frame transport, and broker integration are slice B or later.
+When `VPSDESK_CHANNEL_SOCKET` is present, the plaintext password is read from the first newline-terminated stdin line (never argv), using the same maximum-length/nonempty rules as the legacy Sciter fork path. The process constructs `Session<HeadlessHandler>`, applies the vpsdesk observer permission restrictions, calls `reconnect(false)` once, supervises the session thread, prints explicit `headless-status` JSON lines, and exits when the session ends. Password/2FA/consent/insecure-transport prompts are fatal statuses and are never auto-confirmed.
+
+Decoded little-endian ARGB/BGRA pixel-buffer frames are copied into bounded latest-frame buffers and published to `${VPSDESK_OBSERVER_FRAME_DIR:-/run/vpsdesk-observer}` as `frame-<display>.bin` plus `frame-<display>.meta`. Files are written through temporary names and atomically renamed, with metadata renamed after the binary payload. Metadata keys are exactly `width`, `height`, `stride`, `frame_no`, `display`, `round`, `geometry_rev`, and `monotonic_ts` (`CLOCK_MONOTONIC` nanoseconds). No PNG/JPEG encoding happens in the rust hot path.
+
+On this x86_64 WSL host the gstreamer arm64/amd64 development packages cannot be co-installed cleanly. If a full x86_64 link (not merely `cargo check`) complains about missing `-lgstvideo-1.0` or `-lgstapp-1.0`, use temporary local `.so` symlinks/pkg-config shims rather than removing the arm64 development package needed by the observer cross-build.
