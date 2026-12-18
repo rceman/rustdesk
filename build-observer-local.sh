@@ -68,7 +68,7 @@ EOF
 install_packages() {
   local host_packages=(
     ca-certificates curl wget git python3 build-essential
-    clang cmake pkg-config nasm ninja-build libclang-dev llvm-dev
+    clang cmake pkg-config nasm ninja-build libclang-dev llvm-dev libssl-dev
     binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
   )
 
@@ -138,8 +138,8 @@ EOF
 install_rust() {
   export PATH="$HOME/.cargo/bin:$PATH"
   if ! command -v rustup >/dev/null 2>&1; then
-    echo "rustup is required but not installed" >&2
-    exit 1
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+    hash -r
   fi
   if ! rustup toolchain list | grep -q "^${RUST_VERSION}-x86_64-unknown-linux-gnu"; then
     rustup toolchain install "$RUST_VERSION" --profile minimal
@@ -159,11 +159,18 @@ configure_build_env() {
   export RANLIB_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ranlib
 
   export PKG_CONFIG_ALLOW_CROSS=1
-  export PKG_CONFIG_PATH="$ARM64_PKGCONFIG:/usr/share/pkgconfig"
-  export PKG_CONFIG_LIBDIR="$ARM64_PKGCONFIG:/usr/share/pkgconfig"
-  export PKG_CONFIG_SYSROOT_DIR=/
+  export PKG_CONFIG_PATH_aarch64_unknown_linux_gnu="$ARM64_PKGCONFIG:/usr/share/pkgconfig"
+  export PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="$ARM64_PKGCONFIG:/usr/share/pkgconfig"
+  export PKG_CONFIG_SYSROOT_DIR_aarch64_unknown_linux_gnu=/
 
   export BINDGEN_EXTRA_CLANG_ARGS="--target=aarch64-linux-gnu -I/usr/aarch64-linux-gnu/include -I/usr/include/aarch64-linux-gnu"
+}
+
+pkg_config_cross() {
+  PKG_CONFIG_PATH="$ARM64_PKGCONFIG:/usr/share/pkgconfig" \
+  PKG_CONFIG_LIBDIR="$ARM64_PKGCONFIG:/usr/share/pkgconfig" \
+  PKG_CONFIG_SYSROOT_DIR=/ \
+    pkg-config "$@"
 }
 
 verify_pkg_config() {
@@ -175,7 +182,7 @@ verify_pkg_config() {
   )
   local missing=()
   for pc in "${required[@]}"; do
-    if ! pkg-config --exists "$pc"; then
+    if ! pkg_config_cross --exists "$pc"; then
       missing+=("$pc")
     fi
   done
@@ -187,8 +194,8 @@ verify_pkg_config() {
 
 prepare_sources() {
   cd "$REPO"
+  git submodule update --init --recursive libs/hbb_common
   sed -i 's/last\.is_none_or(|t| t\.elapsed() >= Duration::from_secs(1))/last.as_ref().map_or(true, |t| t.elapsed() >= Duration::from_secs(1))/' src/vpsdesk_channel_probe.rs
-  python3 res/inline-sciter.py
 }
 
 main() {
@@ -204,11 +211,11 @@ main() {
   echo "rustc: $(rustc --version)"
   echo "cargo: $(cargo --version)"
   echo "linker: $CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"
-  echo "pkg-config libyuv: $(pkg-config --modversion libyuv)"
+  echo "pkg-config libyuv: $(pkg_config_cross --modversion libyuv)"
 
   local started ended
   started=$(date +%s)
-  if cargo build --release --features inline,linux-pkg-config --target aarch64-unknown-linux-gnu; then
+  if cargo build --release --no-default-features --features headless,linux-pkg-config --target aarch64-unknown-linux-gnu; then
     ended=$(date +%s)
     echo "build_seconds=$((ended-started))"
     ls -lh target/aarch64-unknown-linux-gnu/release/rustdesk
