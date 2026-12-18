@@ -752,6 +752,43 @@ impl<T: InvokeUiSession> Remote<T> {
                 e.y = y.clamp(-10, 10);
                 self.lab_send_mouse(peer, e).await;
             }
+            "refresh" | "refresh_video" => {
+                let display = match v.get("display") {
+                    None => 0,
+                    Some(value) => match value.as_i64() {
+                        Some(display) => display,
+                        None => {
+                            eprintln!(
+                                "vpsdesk-video-refresh event=refresh_video op={} rejected invalid_display",
+                                op
+                            );
+                            return;
+                        }
+                    },
+                };
+                let display_count = self
+                    .handler
+                    .lc
+                    .read()
+                    .unwrap()
+                    .peer_info
+                    .as_ref()
+                    .map(|pi| pi.displays.len() as i64)
+                    .unwrap_or(1)
+                    .clamp(1, 4);
+                if !(0..display_count).contains(&display) {
+                    eprintln!(
+                        "vpsdesk-video-refresh event=refresh_video op={} display={} rejected invalid_display count={}",
+                        op, display, display_count
+                    );
+                    return;
+                }
+                eprintln!(
+                    "vpsdesk-video-refresh event=refresh_video op={} display={} accepted",
+                    op, display
+                );
+                self.handler.refresh_video(display as _);
+            }
             _ => {}
         }
     }
@@ -820,11 +857,18 @@ impl<T: InvokeUiSession> Remote<T> {
                 match &msg.union {
                     Some(message::Union::Misc(misc)) => match misc.union {
                         Some(misc::Union::RefreshVideo(_)) => {
+                            eprintln!(
+                                "vpsdesk-video-refresh event=refresh_video send scope=all"
+                            );
                             self.video_threads.iter().for_each(|(_, v)| {
                                 *v.discard_queue.write().unwrap() = true;
                             });
                         }
                         Some(misc::Union::RefreshVideoDisplay(display)) => {
+                            eprintln!(
+                                "vpsdesk-video-refresh event=refresh_video send display={}",
+                                display
+                            );
                             if let Some(v) = self.video_threads.get_mut(&(display as usize)) {
                                 *v.discard_queue.write().unwrap() = true;
                             }
